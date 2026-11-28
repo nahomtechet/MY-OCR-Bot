@@ -9,28 +9,27 @@ const { isAiRescueEnabled, rescueWithGeminiVision } = require("./aiRescue");
 
 const MRZ_WHITELIST = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<";
 
-// Load the robust MRZ & VIZ parsers from the project
-let Mrz = null;
-try {
-  Mrz = require("../../1.6.7_0/js/mrz.js");
-} catch (_err) {
-  try {
-    Mrz = require("../1.6.7_0/js/mrz.js");
-  } catch (err2) {
-    console.error("Warning: Could not load mrz.js:", err2.message);
+// Load the robust MRZ & VIZ parsers (bundled in ./lib for standalone deploys, with monorepo fallback)
+function loadBundledParserModule(moduleName) {
+  const candidates = [
+    `./lib/${moduleName}`,
+    `../../1.6.7_0/js/${moduleName}`,
+    `../1.6.7_0/js/${moduleName}`,
+  ];
+  let lastErr = null;
+  for (const relPath of candidates) {
+    try {
+      return require(relPath);
+    } catch (err) {
+      lastErr = err;
+    }
   }
+  console.error(`Warning: Could not load ${moduleName}:`, lastErr?.message || "not found");
+  return null;
 }
 
-let Parser = null;
-try {
-  Parser = require("../../1.6.7_0/js/parser.js");
-} catch (_err) {
-  try {
-    Parser = require("../1.6.7_0/js/parser.js");
-  } catch (err2) {
-    console.error("Warning: Could not load parser.js:", err2.message);
-  }
-}
+const Mrz = loadBundledParserModule("mrz.js");
+const Parser = loadBundledParserModule("parser.js");
 
 /**
  * Generate a 10-digit random phone number strictly starting with 09

@@ -1,14 +1,14 @@
 const crypto = require("crypto");
-const path = require("path");
 const { DatabaseSync } = require("node:sqlite");
 const ExcelJS = require("exceljs");
+const { resolveDbPath } = require("./dbPath");
 
-const DB_PATH = path.resolve(__dirname, "../passport_local.sqlite");
 let dbInstance = null;
 
 function getDb() {
   if (dbInstance) return dbInstance;
-  const db = new DatabaseSync(DB_PATH);
+  const db = new DatabaseSync(resolveDbPath());
+  db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
 
   // Ensure existing server.js tables + bot_scans table exist safely
   db.exec(`

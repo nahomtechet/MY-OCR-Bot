@@ -1,4 +1,10 @@
 const sharp = require("sharp");
+const { isLowMemoryEnvironment } = require("./runtimeConfig");
+
+if (isLowMemoryEnvironment()) {
+  sharp.cache({ memory: 24, files: 0, items: 32 });
+  sharp.concurrency(1);
+}
 
 /**
  * Linear-time 2-pass separable box blur for background illumination estimation

@@ -1,7 +1,8 @@
-require("dotenv").config({ path: require("path").resolve(__dirname, "../.env") });
 const crypto = require("crypto");
-const { Bot, InlineKeyboardBuilder, InputFile } = require("node-telegram-bot-api");
+const { Bot, InlineKeyboardBuilder, InputFile, registerExpressWebhook } = require("node-telegram-bot-api");
 const { run } = require("node-telegram-bot-api/node");
+const { loadEnv } = require("./envLoader");
+const { isLowMemoryEnvironment } = require("./runtimeConfig");
 const { warmUpPool, getPoolStats, terminateWorker } = require("./ocrService");
 const {
   extractPassportFromImage,
@@ -20,6 +21,76 @@ const {
 } = require("./storage");
 const { isAiRescueEnabled } = require("./aiRescue");
 const PassportQueue = require("./queue");
+
+loadEnv();
+
+function isValidToken(token) {
+  return Boolean(
+    token &&
+    typeof token === "string" &&
+    token.trim() !== "" &&
+    token.trim() !== "YOUR_TELEGRAM_BOT_TOKEN_HERE"
+  );
+}
+
+/**
+ * Normalize webhook path and derive deterministic Telegram webhook secret token.
+ */
+function resolveWebhookConfig(token) {
+  const rawMode = (process.env.BOT_MODE || "auto").trim().toLowerCase();
+  const baseUrl = (
+    process.env.TELEGRAM_WEBHOOK_URL ||
+    process.env.WEBHOOK_URL ||
+    process.env.PUBLIC_URL ||
+    ""
+  ).trim().replace(/\/+$/, "");
+
+  const rawPath = (process.env.WEBHOOK_PATH || "/telegram/webhook").trim();
+  const webhookPath = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
+
+  let webhookUrl = "";
+  if (baseUrl) {
+    webhookUrl = baseUrl.endsWith(webhookPath) ? baseUrl : `${baseUrl}${webhookPath}`;
+  }
+
+  const useWebhook =
+    rawMode === "webhook"
+      ? Boolean(webhookUrl)
+      : rawMode === "polling"
+        ? false
+        : Boolean(webhookUrl);
+
+  const rawSecret = (process.env.TELEGRAM_WEBHOOK_SECRET || "").trim();
+  const secretToken = rawSecret && /^[A-Za-z0-9_-]{1,256}$/.test(rawSecret)
+    ? rawSecret
+    : crypto
+        .createHmac("sha256", "snapdeploy-passport-bot")
+        .update(String(token || ""))
+        .digest("hex");
+
+  return {
+    mode: useWebhook ? "webhook" : "polling",
+    webhookPath,
+    webhookUrl,
+    secretToken,
+  };
+}
+
+/**
+ * Run async worker over items with a bounded concurrency cap while preserving order.
+ */
+async function mapWithConcurrency(items, limit, worker) {
+  const concurrency = Math.max(1, Math.min(limit, items.length));
+  let cursor = 0;
+  const runners = Array.from({ length: concurrency }, async () => {
+    while (cursor < items.length) {
+      const idx = cursor;
+      cursor += 1;
+      await worker(items[idx], idx);
+    }
+  });
+  await Promise.all(runners);
+}
 
 /**
  * Render an ASCII/Unicode progress bar for Telegram messages
@@ -79,6 +150,27 @@ function createBotApp(token) {
   const bot = new Bot(token);
   // Keep recent completed batches in memory for instant Excel export buttons (LRU capped at 50)
   const batchRecordsMap = new Map();
+  // Dedupe update_id across webhook redeliveries (fastAck) and polling restarts
+  const seenUpdateIds = new Map();
+
+  bot.catch((err) => {
+    console.error("[Bot] Middleware error:", err?.message || err);
+  });
+
+  bot.use(async (ctx, next) => {
+    const updateId = ctx.update?.update_id;
+    if (typeof updateId === "number") {
+      if (seenUpdateIds.has(updateId)) {
+        return;
+      }
+      seenUpdateIds.set(updateId, Date.now());
+      if (seenUpdateIds.size > 500) {
+        const oldestId = seenUpdateIds.keys().next().value;
+        seenUpdateIds.delete(oldestId);
+      }
+    }
+    await next();
+  });
 
   function rememberBatch(batchId, records) {
     batchRecordsMap.set(batchId, records);
@@ -110,7 +202,7 @@ function createBotApp(token) {
   }
 
   /**
-   * Process an entire batch in parallel using the dual-model OCR pool + Pro CV + SQLite cache,
+   * Process an entire batch using bounded concurrency in the dual-model OCR pool + Pro CV + SQLite cache,
    * update a live progress bar, and send all results only after all photos complete.
    */
   async function processPassportBatch(items) {
@@ -120,6 +212,11 @@ function createBotApp(token) {
     const chatId = items[0].chatId;
     const startTime = Date.now();
     const batchId = crypto.randomUUID().slice(0, 8);
+
+    const parsedConcurrency = parseInt(process.env.OCR_BATCH_CONCURRENCY || "", 10);
+    const batchConcurrency = Number.isFinite(parsedConcurrency) && parsedConcurrency > 0
+      ? parsedConcurrency
+      : (isLowMemoryEnvironment() ? 2 : 4);
 
     let progressMsg = null;
     try {
@@ -175,60 +272,58 @@ function createBotApp(token) {
     let completed = 0;
     const results = new Array(total);
 
-    await Promise.all(
-      items.map(async (item, idx) => {
-        try {
-          const fileInfo = await bot.api.getFile({ file_id: item.fileId });
-          if (!fileInfo || !fileInfo.file_path) {
-            throw new Error("Unable to retrieve file path from Telegram API.");
-          }
-
-          const fileUrl = `https://api.telegram.org/file/bot${token}/${fileInfo.file_path}`;
-          const response = await fetch(fileUrl);
-          if (!response.ok) {
-            throw new Error(`Failed to download image from Telegram: ${response.statusText}`);
-          }
-
-          const imageBuffer = Buffer.from(await response.arrayBuffer());
-          const imageHash = hashImageBuffer(imageBuffer);
-
-          // Check SQLite SHA-256 cache for identical re-uploads
-          const cached = findCachedByHash(imageHash);
-          let parsed;
-          if (cached) {
-            const expIso = cached.expiry_date && /^\d{2}\/\d{2}\/\d{4}$/.test(cached.expiry_date)
-              ? cached.expiry_date.split("/").reverse().join("-")
-              : "";
-            const expWarn = evaluateExpiryWarning(expIso);
-            parsed = {
-              full_name: cached.full_name,
-              passport_number: cached.passport_number,
-              gender: cached.gender,
-              date_of_birth: cached.date_of_birth,
-              expiry_date: cached.expiry_date || "",
-              isExpired: expWarn.isExpired,
-              expiresSoon: expWarn.expiresSoon,
-              mrz_verified: Boolean(cached.mrz_verified),
-              isComplete: true,
-              phone: generateEthiopianPhone(),
-              source: "cache",
-            };
-          } else {
-            parsed = await extractPassportFromImage(imageBuffer);
-          }
-
-          results[idx] = { ok: true, parsed, imageHash, item };
-        } catch (err) {
-          console.error(`[Bot] Error processing passport ${idx + 1}/${total} for chat ${chatId}:`, err.message);
-          results[idx] = { ok: false, error: err, item };
-        } finally {
-          completed += 1;
-          if (completed < total) {
-            scheduleProgressUpdate(completed);
-          }
+    await mapWithConcurrency(items, batchConcurrency, async (item, idx) => {
+      try {
+        const fileInfo = await bot.api.getFile({ file_id: item.fileId });
+        if (!fileInfo || !fileInfo.file_path) {
+          throw new Error("Unable to retrieve file path from Telegram API.");
         }
-      })
-    );
+
+        const fileUrl = `https://api.telegram.org/file/bot${token}/${fileInfo.file_path}`;
+        const response = await fetch(fileUrl);
+        if (!response.ok) {
+          throw new Error(`Failed to download image from Telegram: ${response.statusText}`);
+        }
+
+        const imageBuffer = Buffer.from(await response.arrayBuffer());
+        const imageHash = hashImageBuffer(imageBuffer);
+
+        // Check SQLite SHA-256 cache for identical re-uploads
+        const cached = findCachedByHash(imageHash);
+        let parsed;
+        if (cached) {
+          const expIso = cached.expiry_date && /^\d{2}\/\d{2}\/\d{4}$/.test(cached.expiry_date)
+            ? cached.expiry_date.split("/").reverse().join("-")
+            : "";
+          const expWarn = evaluateExpiryWarning(expIso);
+          parsed = {
+            full_name: cached.full_name,
+            passport_number: cached.passport_number,
+            gender: cached.gender,
+            date_of_birth: cached.date_of_birth,
+            expiry_date: cached.expiry_date || "",
+            isExpired: expWarn.isExpired,
+            expiresSoon: expWarn.expiresSoon,
+            mrz_verified: Boolean(cached.mrz_verified),
+            isComplete: true,
+            phone: generateEthiopianPhone(),
+            source: "cache",
+          };
+        } else {
+          parsed = await extractPassportFromImage(imageBuffer);
+        }
+
+        results[idx] = { ok: true, parsed, imageHash, item };
+      } catch (err) {
+        console.error(`[Bot] Error processing passport ${idx + 1}/${total} for chat ${chatId}:`, err.message);
+        results[idx] = { ok: false, error: err, item };
+      } finally {
+        completed += 1;
+        if (completed < total) {
+          scheduleProgressUpdate(completed);
+        }
+      }
+    });
 
     if (pendingTimer) {
       clearTimeout(pendingTimer);
@@ -394,55 +489,146 @@ function createBotApp(token) {
   return { bot, passportQueue, processPassportBatch };
 }
 
-function startBot() {
-  const token = process.env.TELEGRAM_BOT_TOKEN;
+/**
+ * Initialize and start the Telegram OCR bot in either webhook mode (when Express app + PUBLIC_URL/WEBHOOK_URL
+ * are provided) or long-polling mode.
+ */
+function startBot(options = {}) {
+  const token = (process.env.TELEGRAM_BOT_TOKEN || "").trim();
 
-  if (!token || token === "YOUR_TELEGRAM_BOT_TOKEN_HERE" || token.trim() === "") {
-    console.error("==================================================================");
-    console.error("ERROR: TELEGRAM_BOT_TOKEN is not configured in server/.env");
-    console.error("Please add your Telegram bot token to server/.env and restart.");
-    console.error("Example: TELEGRAM_BOT_TOKEN=123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ");
-    console.error("==================================================================");
-    process.exit(1);
+  if (!isValidToken(token)) {
+    if (options.exitOnMissingToken !== false) {
+      console.error("==================================================================");
+      console.error("ERROR: TELEGRAM_BOT_TOKEN is not configured");
+      console.error("Please set TELEGRAM_BOT_TOKEN in environment variables or .env and restart.");
+      console.error("Example: TELEGRAM_BOT_TOKEN=123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ");
+      console.error("==================================================================");
+      process.exit(1);
+    }
+    console.warn("[Bot] TELEGRAM_BOT_TOKEN is not set; Telegram bot is disabled until configured.");
+    return {
+      configured: false,
+      mode: "disabled",
+      getStatus: () => ({ configured: false, mode: "disabled", running: false, pool: getPoolStats() }),
+      stop: async () => {},
+    };
   }
 
   console.log("[Bot] Initializing Pro Passport OCR Telegram Bot...");
   const { bot } = createBotApp(token);
+  const webhookCfg = resolveWebhookConfig(token);
+  const effectiveMode = webhookCfg.mode === "webhook" && options.app ? "webhook" : "polling";
+
+  let poolReady = false;
+  let botRunning = false;
+  let lastError = null;
+  let stopping = false;
+  let pollingPromise = null;
 
   warmUpPool()
     .then(() => {
+      poolReady = true;
       const stats = getPoolStats();
       console.log(
         `[Bot] Offline Dual-Model Pool ready: ocrb=${stats.ocrbWorkers}, eng=${stats.engWorkers}, aiRescue=${isAiRescueEnabled()}`
       );
     })
     .catch((err) => {
+      lastError = err.message;
       console.error("[Bot] OCR pool warm-up failed:", err.message);
     });
 
-  console.log("[Bot] Starting polling...");
-  run(bot)
-    .then(() => {
-      console.log("[Bot] Bot polling ended.");
-    })
-    .catch((err) => {
-      console.error("[Bot] Fatal polling error:", err);
+  if (effectiveMode === "webhook") {
+    registerExpressWebhook(bot, options.app, {
+      path: webhookCfg.webhookPath,
+      secretToken: webhookCfg.secretToken,
+      fastAck: true,
     });
+    console.log(`[Bot] Registered Telegram webhook route at POST ${webhookCfg.webhookPath}`);
 
-  console.log("[Bot] Bot is online and listening for messages!");
+    bot.init()
+      .then(() =>
+        bot.api.setWebhook({
+          url: webhookCfg.webhookUrl,
+          secret_token: webhookCfg.secretToken,
+          drop_pending_updates: false,
+        })
+      )
+      .then(() => {
+        botRunning = true;
+        console.log(`[Bot] Webhook active at ${webhookCfg.webhookUrl}`);
+      })
+      .catch((err) => {
+        lastError = err.message;
+        console.error("[Bot] Failed to register Telegram webhook:", err.message);
+      });
+  } else {
+    console.log("[Bot] Starting Telegram long polling...");
+    pollingPromise = bot.api.deleteWebhook({ drop_pending_updates: false })
+      .catch(() => {})
+      .then(() => {
+        if (stopping) return undefined;
+        botRunning = true;
+        return options.installSignalHandlers === false ? bot.startPolling() : run(bot);
+      })
+      .then(() => {
+        botRunning = false;
+        console.log("[Bot] Bot polling ended.");
+      })
+      .catch((err) => {
+        botRunning = false;
+        lastError = err?.message || String(err);
+        if (!stopping) {
+          console.error("[Bot] Fatal polling error:", err);
+        }
+      });
+    console.log("[Bot] Bot is online and listening for messages!");
+  }
 
-  const shutdown = async () => {
-    console.log("\n[Bot] Shutting down gracefully...");
+  const stop = async () => {
+    if (stopping) return;
+    stopping = true;
+    botRunning = false;
     try {
-      await bot.stop();
-    } catch {}
+      bot.stop();
+    } catch (_err) {}
+    if (pollingPromise) {
+      await pollingPromise.catch(() => {});
+    }
+    try {
+      await bot.close();
+    } catch (_err) {}
     await terminateWorker();
     closeDb();
-    process.exit(0);
   };
 
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
+  if (options.installSignalHandlers !== false) {
+    const shutdown = async () => {
+      console.log("\n[Bot] Shutting down gracefully...");
+      await stop();
+      process.exit(0);
+    };
+    process.on("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
+  }
+
+  return {
+    configured: true,
+    mode: effectiveMode,
+    webhookPath: effectiveMode === "webhook" ? webhookCfg.webhookPath : null,
+    webhookUrl: effectiveMode === "webhook" ? webhookCfg.webhookUrl : null,
+    bot,
+    getStatus: () => ({
+      configured: true,
+      mode: effectiveMode,
+      running: botRunning,
+      poolReady,
+      aiRescue: isAiRescueEnabled(),
+      lastError,
+      pool: getPoolStats(),
+    }),
+    stop,
+  };
 }
 
 if (require.main === module) {
@@ -453,4 +639,7 @@ module.exports = {
   renderProgressBar,
   formatProgressText,
   createBotApp,
+  startBot,
+  resolveWebhookConfig,
+  isValidToken,
 };

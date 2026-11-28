@@ -2,12 +2,16 @@ const os = require("os");
 const path = require("path");
 const fs = require("fs");
 const { createWorker, OEM } = require("tesseract.js");
+const { isLowMemoryEnvironment } = require("./runtimeConfig");
 
 const TESSDATA_DIR = path.join(__dirname, "tessdata");
 const HAS_LOCAL_OCRB = fs.existsSync(path.join(TESSDATA_DIR, "ocrb.traineddata.gz"));
 const HAS_LOCAL_ENG = fs.existsSync(path.join(TESSDATA_DIR, "eng.traineddata.gz"));
 
-const DEFAULT_POOL_SIZE = Math.min(Math.max(2, os.cpus().length - 1), 4);
+const LOW_MEMORY_MODE = isLowMemoryEnvironment();
+const DEFAULT_POOL_SIZE = LOW_MEMORY_MODE
+  ? 2
+  : Math.min(Math.max(2, os.cpus().length - 1), 4);
 const configuredWorkers = parseInt(process.env.OCR_WORKERS || "", 10);
 const TOTAL_WORKERS = Number.isFinite(configuredWorkers) && configuredWorkers > 0
   ? configuredWorkers

@@ -1,0 +1,26 @@
+{
+  "name": "my-ocr-bot",
+  "version": "1.0.0",
+  "description": "Passport Autofill backend server and Telegram Pro Passport OCR bot",
+  "main": "start.js",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "start": "node start.js",
+    "start:server": "node server.js",
+    "start:bot": "node index.js",
+    "test": "node test_smoke.js"
+  },
+  "license": "ISC",
+  "dependencies": {
+    "cors": "^2.8.6",
+    "dotenv": "^18.0.10",
+    "exceljs": "^4.4.0",
+    "express": "^5.3.0",
+    "node-telegram-bot-api": "^2.4.1",
+    "sharp": "^0.35.5",
+    "tesseract.js": "^7.0.0"
+  }
+}
