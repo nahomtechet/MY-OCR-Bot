@@ -21,6 +21,8 @@ const {
 } = require("./storage");
 const { isAiRescueEnabled } = require("./aiRescue");
 const PassportQueue = require("./queue");
+const { registerVisaHandlers } = require("./visaHandler");
+const { closeVisaDb } = require("./visaStorage");
 
 loadEnv();
 
@@ -415,6 +417,8 @@ function createBotApp(token) {
 
   const passportQueue = new PassportQueue(processPassportBatch, { debounceMs: 1000 });
 
+  registerVisaHandlers(bot, { token });
+
   bot.command("start", async (ctx) => {
     await ctx.reply(WELCOME_MESSAGE).catch(() => {});
   });
@@ -600,6 +604,7 @@ function startBot(options = {}) {
     } catch (_err) {}
     await terminateWorker();
     closeDb();
+    closeVisaDb();
   };
 
   if (options.installSignalHandlers !== false) {
